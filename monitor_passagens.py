@@ -114,9 +114,9 @@ def build_url(cfg: dict, modo: str = IDA_TOTAL) -> str:
     """Monta a URL do Google Flights para um dos tipos de consulta.
 
     Na consulta de ida e volta o preco exibido e o total da viagem. O preco de cada
-    trecho isolado sai das consultas de so ida, porque o Google nao aceita indicar
-    por URL que a ida ja foi escolhida. Inverter os trechos numa ida e volta nao
-    serve: vira outra viagem (saindo do destino, com datas fora de ordem).
+    trecho isolado sai das consultas de so ida. Inverter os trechos numa ida e volta
+    nao serve: vira outra viagem (saindo do destino, com datas fora de ordem). Para
+    fixar a ida escolhida na URL (voos especificos), veja url_especifica.
     """
     seat = SEAT_CLASSES.get(str(cfg.get("classe", "economica")).lower(), 1)
     ida = _leg(cfg["data_ida"], cfg["origem"], cfg["destino"])
@@ -356,6 +356,226 @@ def combina(totais: list[Voo], avulsos: list[Voo]) -> list[Voo]:
     return sorted(por_chave.values(), key=lambda v: v.preco_ordenacao())
 
 
+# ------------------------------------------------------------ voos especificos
+# Alem do HTML visivel, a pagina traz os dados dos itinerarios em blocos
+# AF_initDataCallback, com o numero de cada voo (ex.: ["G3","2001",null,"Gol"])
+# e o preco do itinerario. E por eles que os voos escolhidos sao encontrados.
+
+
+@dataclass
+class Segmento:
+    companhia: str      # codigo IATA da companhia, ex.: G3
+    numero: str         # numero do voo, ex.: 2001
+    origem: str
+    destino: str
+    data: str           # AAAA-MM-DD da partida
+    partida: str
+    chegada: str
+
+    def codigo(self) -> str:
+        return "{} {}".format(self.companhia, self.numero)
+
+
+@dataclass
+class Itinerario:
+    segmentos: list[Segmento]
+    preco: int
+
+    def codigos(self) -> list[str]:
+        return [s.codigo() for s in self.segmentos]
+
+    def descricao(self) -> str:
+        return " + ".join(
+            "{} {} {} -> {} {}".format(s.codigo(), s.origem, s.partida, s.destino, s.chegada)
+            for s in self.segmentos
+        )
+
+
+_DATA_CALLBACK = re.compile(r"AF_initDataCallback\(\{key: 'ds:\d+'.*?data:", re.DOTALL)
+
+
+def normaliza_voo(codigo: str) -> str:
+    """'g3 2001', 'G32001' e 'G3-2001' viram 'G3 2001'."""
+    limpo = re.sub(r"[\s\-]+", "", str(codigo)).upper()
+    match = re.fullmatch(r"([A-Z0-9]{2})(\d{1,4})", limpo)
+    if not match:
+        return limpo
+    return "{} {}".format(match.group(1), int(match.group(2)))
+
+
+def _hora(valor) -> str:
+    if not isinstance(valor, list) or not valor:
+        return "?"
+    horas = valor[0] or 0
+    minutos = valor[1] if len(valor) > 1 and valor[1] else 0
+    return "{:02d}:{:02d}".format(horas, minutos)
+
+
+def _segmento(bruto) -> Segmento | None:
+    try:
+        voo = bruto[22]
+        data = bruto[20]
+        if not (isinstance(voo, list) and len(voo) >= 2 and isinstance(voo[0], str)):
+            return None
+        return Segmento(
+            companhia=voo[0],
+            numero=str(voo[1]),
+            origem=bruto[3],
+            destino=bruto[6],
+            data="{:04d}-{:02d}-{:02d}".format(*data[:3]),
+            partida=_hora(bruto[8]),
+            chegada=_hora(bruto[10]),
+        )
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _busca_itinerarios(no, saida: list[Itinerario]) -> None:
+    if not isinstance(no, list):
+        return
+    try:
+        cabeca, preco = no[0], no[1][0][1]
+        brutos = cabeca[2]
+        if isinstance(preco, int) and preco > 0 and isinstance(brutos, list) and brutos:
+            segmentos = [_segmento(b) for b in brutos if isinstance(b, list) and len(b) > 22]
+            if segmentos and len(segmentos) == len(brutos) and all(segmentos):
+                saida.append(Itinerario(segmentos, preco))
+                return
+    except (IndexError, TypeError, KeyError):
+        pass
+    for filho in no:
+        _busca_itinerarios(filho, saida)
+
+
+def parse_itinerarios(page: str) -> list[Itinerario]:
+    """Le os itinerarios (com numero de cada voo e preco) dos dados da pagina."""
+    saida: list[Itinerario] = []
+    decoder = json.JSONDecoder()
+    for match in _DATA_CALLBACK.finditer(page):
+        try:
+            dado, _ = decoder.raw_decode(page, match.end())
+        except ValueError:
+            continue
+        _busca_itinerarios(dado, saida)
+    return saida
+
+
+def acha_itinerario(itinerarios: list[Itinerario], voos: list[str]) -> Itinerario | None:
+    """Menor preco entre os itinerarios formados exatamente pelos voos pedidos."""
+    alvo = [normaliza_voo(v) for v in voos]
+    iguais = [
+        it for it in itinerarios if [normaliza_voo(c) for c in it.codigos()] == alvo
+    ]
+    return min(iguais, key=lambda it: it.preco) if iguais else None
+
+
+def _voo_escolhido(seg: Segmento) -> bytes:
+    """Campo 4 do trecho: um voo ja escolhido, como o Google grava ao clicar nele."""
+    return _field_msg(
+        4,
+        _field_str(1, seg.origem)
+        + _field_str(2, seg.data)
+        + _field_str(3, seg.destino)
+        + _field_str(5, seg.companhia)
+        + _field_str(6, seg.numero),
+    )
+
+
+def url_especifica(
+    cfg: dict, mon: dict, modo: str, ida_escolhida: Itinerario | None = None
+) -> str:
+    """URL para um monitoramento de voos especificos.
+
+    IDA_AVULSA e VOLTA_AVULSA: pesquisa de so ida de cada trecho.
+    IDA_TOTAL: ida e volta com a ida ja escolhida; a pagina lista as voltas com o
+    total da viagem, o que da o preco exato do par ida + volta comprado junto.
+    """
+    seat = SEAT_CLASSES.get(str(mon.get("classe", cfg.get("classe", "economica"))).lower(), 1)
+    adultos = int(mon.get("adultos", cfg.get("adultos", 1)))
+    ida = _leg(mon["data_ida"], mon["origem"], mon["destino"])
+    volta = _leg(mon["data_volta"], mon["destino"], mon["origem"])
+    if modo == IDA_AVULSA:
+        legs, round_trip = [ida], False
+    elif modo == VOLTA_AVULSA:
+        legs, round_trip = [volta], False
+    else:
+        if ida_escolhida is not None:
+            ida += b"".join(_voo_escolhido(s) for s in ida_escolhida.segmentos)
+        legs, round_trip = [ida, volta], True
+    query = urllib.parse.urlencode(
+        {
+            "tfs": build_tfs(legs, adultos, seat, round_trip),
+            "hl": "pt-BR",
+            "gl": "BR",
+            "curr": mon.get("moeda", cfg.get("moeda", "BRL")),
+            "tfu": "EgQIABABIgA",
+        }
+    )
+    return "https://www.google.com/travel/flights?" + query
+
+
+@dataclass
+class ResultadoEspecifico:
+    ida: Itinerario | None = None
+    volta: Itinerario | None = None
+    total: int | None = None   # ida e volta comprando junto, exatamente estes voos
+
+    @property
+    def soma(self) -> int | None:
+        if self.ida is None or self.volta is None:
+            return None
+        return self.ida.preco + self.volta.preco
+
+    def melhor_preco(self) -> int | None:
+        candidatos = [p for p in (self.total, self.soma) if p is not None]
+        return min(candidatos) if candidatos else None
+
+
+def consulta_itinerarios(url: str, rotulo: str, tentativas: int = 2) -> list[Itinerario]:
+    log.debug("URL (%s): %s", rotulo, url)
+    for tentativa in range(1, tentativas + 1):
+        page = fetch(url)
+        itinerarios = parse_itinerarios(page)
+        if itinerarios:
+            return itinerarios
+        log.warning(
+            "Nenhum itinerario lido em %s (pagina com %d caracteres, tentativa %d/%d).",
+            rotulo,
+            len(page),
+            tentativa,
+            tentativas,
+        )
+        if tentativa < tentativas:
+            time.sleep(random.uniform(4.0, 8.0))
+    return []
+
+
+def coleta_especifica(cfg: dict, mon: dict) -> ResultadoEspecifico:
+    nome = mon["nome"]
+    res = ResultadoEspecifico()
+
+    lista_ida = consulta_itinerarios(url_especifica(cfg, mon, IDA_AVULSA), nome + " ida")
+    res.ida = acha_itinerario(lista_ida, mon["voos_ida"])
+    if lista_ida and res.ida is None:
+        log.warning("%s: voos de ida %s nao aparecem na pesquisa.", nome, mon["voos_ida"])
+
+    time.sleep(random.uniform(1.5, 4.0))
+    lista_volta = consulta_itinerarios(url_especifica(cfg, mon, VOLTA_AVULSA), nome + " volta")
+    res.volta = acha_itinerario(lista_volta, mon["voos_volta"])
+    if lista_volta and res.volta is None:
+        log.warning("%s: voos de volta %s nao aparecem na pesquisa.", nome, mon["voos_volta"])
+
+    # o total comprando junto so da para ler com a ida escolhida na URL
+    if res.ida is not None:
+        time.sleep(random.uniform(1.5, 4.0))
+        lista_total = consulta_itinerarios(
+            url_especifica(cfg, mon, IDA_TOTAL, res.ida), nome + " ida e volta"
+        )
+        par = acha_itinerario(lista_total, mon["voos_volta"])
+        res.total = par.preco if par else None
+    return res
+
+
 # --------------------------------------------------------------------- telegram
 
 
@@ -467,6 +687,41 @@ def monta_mensagem(cfg: dict, res: Resultado, limite: int, quantos: int = 3) -> 
         ]
 
     url = html_mod.escape(build_url(cfg, IDA_TOTAL), quote=True)
+    linhas += [
+        "",
+        '<a href="{}">Abrir no Google Flights</a>'.format(url),
+        "<i>Verificado em {}</i>".format(datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
+    ]
+    return "\n".join(linhas)
+
+
+def monta_mensagem_especifica(
+    cfg: dict, mon: dict, res: ResultadoEspecifico, limite: int | None
+) -> str:
+    def trecho(rotulo: str, data: str, voos: list[str], it: Itinerario | None) -> list[str]:
+        cab = "{} ({}): <b>{}</b>".format(rotulo, _br_data(data), moeda(it.preco if it else None))
+        if it is None:
+            return [cab, "  {} - nao encontrado na pesquisa".format(" + ".join(voos))]
+        return [cab] + ["  " + html_mod.escape(it.descricao())]
+
+    titulo = (
+        "<b>Voos escolhidos abaixo de R$ {}!</b>".format(limite)
+        if limite is not None
+        else "<b>Voos escolhidos</b>"
+    )
+    linhas = [
+        titulo,
+        html_mod.escape(mon["nome"]),
+        "",
+        "<b>PRECOS</b>",
+    ]
+    linhas += trecho("Ida", mon["data_ida"], mon["voos_ida"], res.ida)
+    linhas += trecho("Volta", mon["data_volta"], mon["voos_volta"], res.volta)
+    linhas += [
+        "Soma ida + volta (comprando separado): <b>{}</b>".format(moeda(res.soma)),
+        "Ida e volta comprando junto: <b>{}</b>".format(moeda(res.total)),
+    ]
+    url = html_mod.escape(url_especifica(cfg, mon, IDA_TOTAL, res.ida), quote=True)
     linhas += [
         "",
         '<a href="{}">Abrir no Google Flights</a>'.format(url),
@@ -631,6 +886,97 @@ def verifica(cfg: dict, estado: dict, notificar: bool = True) -> Resultado:
     return res
 
 
+def monitoramentos(cfg: dict) -> list[dict]:
+    """Os monitoramentos de voos especificos de config.json ("voos_monitorados").
+
+    Campos que faltarem (origem, destino, datas, preco_maximo) vem da pesquisa principal.
+    """
+    lista = []
+    for indice, bruto in enumerate(cfg.get("voos_monitorados") or [], start=1):
+        mon = dict(bruto)
+        for chave in ("origem", "destino", "data_ida", "data_volta", "preco_maximo"):
+            mon.setdefault(chave, cfg.get(chave))
+        if not mon.get("voos_ida") or not mon.get("voos_volta") or not mon.get("data_volta"):
+            log.error(
+                "voos_monitorados[%d] ignorado: precisa de voos_ida, voos_volta e data_volta.",
+                indice,
+            )
+            continue
+        mon.setdefault(
+            "nome",
+            "{} {} / {}".format(
+                mon["origem"], " + ".join(mon["voos_ida"]), " + ".join(mon["voos_volta"])
+            ),
+        )
+        lista.append(mon)
+    return lista
+
+
+def verifica_especifico(
+    cfg: dict, mon: dict, estado: dict, notificar: bool = True
+) -> ResultadoEspecifico:
+    nome = mon["nome"]
+    limite = int(mon["preco_maximo"])
+    log.info("Consultando voos escolhidos: %s", nome)
+
+    res = coleta_especifica(cfg, mon)
+    melhor = res.melhor_preco()
+    log.info(
+        "%s | Ida: %s | Volta: %s | Soma: %s | Ida e volta junto: %s",
+        nome,
+        moeda(res.ida.preco if res.ida else None),
+        moeda(res.volta.preco if res.volta else None),
+        moeda(res.soma),
+        moeda(res.total),
+    )
+
+    registro = estado.setdefault("voos_monitorados", {}).setdefault(nome, {})
+    registro["ultima_verificacao"] = datetime.now().isoformat(timespec="seconds")
+    registro["preco_ida"] = res.ida.preco if res.ida else None
+    registro["preco_volta"] = res.volta.preco if res.volta else None
+    registro["soma"] = res.soma
+    registro["total_junto"] = res.total
+    if melhor is not None:
+        registro["menor_preco_visto"] = min(melhor, registro.get("menor_preco_visto", melhor))
+
+    if melhor is None or melhor >= limite:
+        log.info("%s: nada abaixo de R$ %d (melhor: %s).", nome, limite, moeda(melhor))
+        salva_estado(estado)
+        return res
+
+    log.info("ACHOU: %s por %s, abaixo de R$ %d", nome, moeda(melhor), limite)
+    if notificar:
+        texto = monta_mensagem_especifica(cfg, mon, res, limite)
+        if telegram_send(cfg["telegram_bot_token"], cfg["telegram_chat_id"], texto):
+            log.info("Alerta dos voos escolhidos enviado no Telegram.")
+            registro["ultimo_preco_alertado"] = melhor
+            registro["ultimo_alerta_em"] = time.time()
+
+    salva_estado(estado)
+    return res
+
+
+def ciclo(cfg: dict, estado: dict, notificar: bool = True) -> bool:
+    """Uma verificacao completa: a pesquisa principal e cada voo monitorado.
+
+    Um erro numa delas e registrado e nao impede as outras. Devolve False se alguma falhou.
+    """
+    ok = True
+    try:
+        verifica(cfg, estado, notificar)
+    except Exception as exc:  # noqa: BLE001
+        log.error("Erro na consulta principal: %s", exc)
+        ok = False
+    for mon in monitoramentos(cfg):
+        time.sleep(random.uniform(1.5, 4.0))
+        try:
+            verifica_especifico(cfg, mon, estado, notificar)
+        except Exception as exc:  # noqa: BLE001
+            log.error("Erro na consulta de %s: %s", mon.get("nome"), exc)
+            ok = False
+    return ok
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Monitor de passagens aereas com alerta no Telegram"
@@ -693,32 +1039,34 @@ def main(argv: list[str] | None = None) -> int:
         print(re.sub(r"<[^>]+>", "", texto))
         ok = telegram_send(cfg["telegram_bot_token"], cfg["telegram_chat_id"], texto)
         print("\nMensagem enviada." if ok else "\nNao foi enviada; confira as credenciais.")
+        for mon in monitoramentos(cfg):
+            res_esp = coleta_especifica(cfg, mon)
+            texto = monta_mensagem_especifica(cfg, mon, res_esp, None)
+            print("\n" + re.sub(r"<[^>]+>", "", texto))
+            enviado = telegram_send(cfg["telegram_bot_token"], cfg["telegram_chat_id"], texto)
+            print("\nMensagem enviada." if enviado else "\nNao foi enviada.")
+            ok = ok and enviado
         return 0 if ok else 1
 
     estado = carrega_estado()
     notificar = not args.sem_notificar
 
     if args.once:
-        try:
-            verifica(cfg, estado, notificar)
-        except Exception as exc:  # noqa: BLE001
-            log.error("Erro na consulta: %s", exc)
-            return 1
-        return 0
+        return 0 if ciclo(cfg, estado, notificar) else 1
 
     intervalo = float(cfg.get("intervalo_minutos", 60))
     log.info("Modo continuo: uma consulta a cada %.0f minuto(s). Ctrl+C para parar.", intervalo)
     falhas = 0
     while True:
         try:
-            verifica(cfg, estado, notificar)
-            falhas = 0
+            if ciclo(cfg, estado, notificar):
+                falhas = 0
+            else:
+                falhas += 1
+                log.error("Verificacao com erro (%d seguidas).", falhas)
         except KeyboardInterrupt:
             log.info("Encerrado pelo usuario.")
             return 0
-        except Exception as exc:  # noqa: BLE001
-            falhas += 1
-            log.error("Erro na consulta (%d seguidas): %s", falhas, exc)
         espera = intervalo * 60 * (1 + min(falhas, 4)) + random.uniform(0, 45)
         try:
             time.sleep(espera)

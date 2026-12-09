@@ -53,6 +53,39 @@ Todos os campos de viagem e monitoramento ficam no JSON:
 | `intervalo_minutos` | Intervalo entre consultas no modo continuo |
 | `telegram_bot_token`, `telegram_chat_id` | Credenciais e destinatario das notificacoes |
 
+### Voos especificos (opcional)
+
+Alem da pesquisa principal, da para acompanhar voos escolhidos pelo numero. Cada
+item de `voos_monitorados` e um monitoramento a parte, com alerta proprio:
+
+```json
+"voos_monitorados": [
+  {
+    "nome": "Gol AJU-CGH via GIG",
+    "origem": "AJU",
+    "destino": "CGH",
+    "data_ida": "2027-04-23",
+    "data_volta": "2027-04-26",
+    "voos_ida": ["G3 2001", "G3 1447"],
+    "voos_volta": ["G3 1450", "G3 2002"],
+    "preco_maximo": 850
+  }
+]
+```
+
+| Campo | Descricao |
+| --- | --- |
+| `nome` | Como o monitoramento aparece no log e no Telegram |
+| `origem`, `destino` | Primeira e ultima cidade da viagem (as conexoes nao entram aqui) |
+| `voos_ida`, `voos_volta` | Voos de cada sentido, na ordem, com o codigo da companhia (`G3 2001`) |
+| `data_ida`, `data_volta`, `preco_maximo` | Se faltarem, vem da pesquisa principal |
+
+So conta o itinerario formado exatamente por esses voos, na ordem dada. Cada
+verificacao faz tres consultas a mais por monitoramento: so ida da ida, so ida
+da volta e ida e volta com a ida ja escolhida, que da o preco exato do par
+comprado junto. O alerta sai quando o menor entre a soma dos dois trechos e o
+total comprado junto fica abaixo de `preco_maximo`.
+
 Os valores acima sao apenas um exemplo: altere origem, destino e os demais
 campos no `config.json` para cada monitoramento. Mantenha o token do bot em
 segredo. Se preferir nao guarda-lo no arquivo, use as variaveis de ambiente
@@ -125,18 +158,25 @@ Unregister-ScheduledTask -TaskName "MonitorPassagensAJU-GRU" -Confirm:$false
   sem intervalo minimo entre avisos.
 - O historico fica em `estado.json` (`menor_preco_ida`, `menor_preco_volta`,
   `menor_total`, `melhores_ida` e `melhores_volta`) e o log em `monitor.log`.
+  Os voos especificos ficam em `voos_monitorados`, um registro por `nome`.
+- Cada voo especifico manda sua propria mensagem, com o preco da ida, o da
+  volta, a soma e o total comprando junto. Um erro numa consulta nao impede as
+  outras. `--previa` manda tambem essas mensagens.
 
 ## Limitacoes
 
 - Os precos vem da pagina publica do Google Flights. Se o Google mudar o HTML ou
   bloquear as consultas, o script registra `Nenhum preco extraido` no log. Nesse
   caso o seletor em `parse_voos` precisa ser ajustado.
-- Intervalos muito curtos aumentam a chance de bloqueio. Como agora sao quatro
-  requisicoes por verificacao, uma consulta por hora e um bom limite; evite menos
+- Intervalos muito curtos aumentam a chance de bloqueio. Como sao quatro
+  requisicoes por verificacao, mais tres para cada voo especifico, uma consulta por hora e um bom limite; evite menos
   de 30 minutos.
 - Precos sao para o total de passageiros configurado, sem bagagem despachada, e
   podem variar na hora da compra.
-- O Google nao permite indicar por URL que a ida ja foi escolhida, entao o script
-  nao consegue confirmar o preco de um par especifico de ida + volta. Combinar a
-  ida mais barata com a volta mais barata pode dar um total um pouco diferente;
-  confira no link antes de comprar.
+- Na pesquisa principal, o total combina a ida mais barata com a volta mais
+  barata, o que pode dar um valor um pouco diferente do par que voce comprar;
+  confira no link antes de comprar. Os voos especificos nao tem esse problema:
+  o total deles vem com a ida ja escolhida na URL.
+- Os voos especificos sao lidos dos dados embutidos na pagina (blocos
+  `AF_initDataCallback`), em `parse_itinerarios`. Se o Google mudar esse formato,
+  o log mostra `Nenhum itinerario lido`.
